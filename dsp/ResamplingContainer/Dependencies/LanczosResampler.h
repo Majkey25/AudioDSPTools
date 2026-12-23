@@ -92,6 +92,8 @@ iPlug 2 includes the following 3rd party libraries (see each license info):
 #include <utility>
 #include <cmath>
 #include <cstring>
+#include <iostream>
+#include <vector>
 
 #if defined AUDIODSPTOOLS_SIMDE
   #if defined(__arm64__)
@@ -100,6 +102,10 @@ iPlug 2 includes the following 3rd party libraries (see each license info):
   #else
     #include <emmintrin.h>
   #endif
+#endif
+
+#if defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64)
+  #include <emmintrin.h>
 #endif
 
 // #include "IPlugConstants.h"
@@ -141,6 +147,10 @@ private:
   // The discretization resolution for the filter table.
   static constexpr size_t kTablePoints = 8192;
   static constexpr double kDeltaX = 1.0 / (kTablePoints);
+  // The ratio of two sample rates is rational, so the filter is only ever read at mPhaseDenominator positions: 160 or
+  // 147 between 44.1 and 48 kHz. Up to this many, each gets its own row of coefficients. That is exact, and a few KB
+  // instead of a table of over 1 MB. The table is for the rates that need more.
+  static constexpr long kMaxPhaseRows = 1024;
 
 public:
   /** Constructor
@@ -155,13 +165,20 @@ public:
     ClearBuffer();
 
 
-    auto kernel = [](double x) {
-      if (std::fabs(x) < 1e-7)
-        return T(1.0);
-
-      const auto pi = iplug::PI;
-      return T(A * std::sin(pi * x) * std::sin(pi * x / A) / (pi * pi * x * x));
-    };
+    if (mPhaseDenominator <= kMaxPhaseRows)
+    {
+      mPhaseRows.resize(mPhaseDenominator * kFilterWidth);
+      for (long phase = 0; phase < mPhaseDenominator; ++phase)
+      {
+        // At a phase of 0, ReadPhase() starts a whole sample earlier.
+        const double x0 = phase == 0 ? 1.0 : (double)phase / (double)mPhaseDenominator;
+        for (size_t i = 0; i < kFilterWidth; ++i)
+        {
+          mPhaseRows[phase * kFilterWidth + i] = Kernel(x0 + (double)i - (double)A);
+        }
+      }
+      return;
+    }
 
     if (!sTablesInitialized)
     {
@@ -172,7 +189,7 @@ public:
         for (auto i = 0; i < kFilterWidth; ++i)
         {
           const double x = x0 + i - A;
-          sTable[t][i] = kernel(x);
+          sTable[t][i] = Kernel(x);
         }
       }
 
@@ -228,7 +245,15 @@ public:
     int populated = 0;
     while (populated < max && (mPhaseInNumerator - mPhaseOutNumerator) > mPhaseDenominator * (A + 1))
     {
-      ReadSamples(((double)(mPhaseInNumerator - mPhaseOutNumerator)) / ((double)mPhaseDenominator), outputs, populated);
+      if (!mPhaseRows.empty())
+      {
+        ReadPhase(mPhaseInNumerator - mPhaseOutNumerator, outputs, populated);
+      }
+      else
+      {
+        ReadSamples(
+          ((double)(mPhaseInNumerator - mPhaseOutNumerator)) / ((double)mPhaseDenominator), outputs, populated);
+      }
       mPhaseOutNumerator += mPhaseOutIncrNumerator;
       populated++;
     }
@@ -246,6 +271,76 @@ public:
   void ClearBuffer() { memset(mInputBuffer, 0, NCHANS * kBufferSize * 2 * sizeof(T)); }
 
 private:
+  static T Kernel(double x)
+  {
+    if (std::fabs(x) < 1e-7)
+      return T(1.0);
+
+    const auto pi = iplug::PI;
+    return T(A * std::sin(pi * x) * std::sin(pi * x / A) / (pi * pi * x * x));
+  }
+
+  // Eight separate sums, so that compilers can use SIMD without being allowed to reorder a sum.
+  template <typename U>
+  static U Dot(const U* row, const U* input)
+  {
+    constexpr size_t kLanes = 8;
+    U sums[kLanes] = {};
+    size_t i = 0;
+    for (; i + kLanes <= kFilterWidth; i += kLanes)
+    {
+      for (size_t lane = 0; lane < kLanes; lane++)
+      {
+        sums[lane] += row[i + lane] * input[i + lane];
+      }
+    }
+    for (; i < kFilterWidth; i++)
+    {
+      sums[0] += row[i] * input[i];
+    }
+    return ((sums[0] + sums[4]) + (sums[2] + sums[6])) + ((sums[1] + sums[5]) + (sums[3] + sums[7]));
+  }
+
+#if defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64)
+  // MSVC does not vectorize the loop above. The same sums in the same order.
+  static float Dot(const float* row, const float* input)
+  {
+    if constexpr (kFilterWidth % 8 != 0)
+    {
+      return Dot<float>(row, input);
+    }
+    else
+    {
+      __m128 low = _mm_setzero_ps(), high = _mm_setzero_ps();
+      for (size_t i = 0; i < kFilterWidth; i += 8)
+      {
+        low = _mm_add_ps(low, _mm_mul_ps(_mm_loadu_ps(row + i), _mm_loadu_ps(input + i)));
+        high = _mm_add_ps(high, _mm_mul_ps(_mm_loadu_ps(row + i + 4), _mm_loadu_ps(input + i + 4)));
+      }
+      const __m128 sums = _mm_add_ps(low, high);
+      const __m128 pairs = _mm_add_ps(sums, _mm_movehl_ps(sums, sums));
+      return _mm_cvtss_f32(_mm_add_ss(pairs, _mm_shuffle_ps(pairs, pairs, 1)));
+    }
+  }
+#endif
+
+  // Same as ReadSamples(), at (ahead / mPhaseDenominator) samples back.
+  inline void ReadPhase(long ahead, T** outputs, int s) const
+  {
+    const long phase = ahead % mPhaseDenominator;
+    const T* row = &mPhaseRows[phase * kFilterWidth];
+
+    long readIndex = mWritePos - ahead / mPhaseDenominator - (phase == 0 ? 0 : 1);
+    readIndex = (readIndex + (long)kBufferSize) & ((long)kBufferSize - 1);
+    readIndex += readIndex <= (long)A ? (long)kBufferSize : 0;
+
+    for (int c = 0; c < NCHANS; c++)
+    {
+      const T* input = &mInputBuffer[c][readIndex - (long)A];
+      outputs[c][s] = Dot(row, input);
+    }
+  }
+
 #ifdef IPLUG_SIMDE
   inline void ReadSamples(double xBack, T** outputs, int s) const
   {
@@ -384,6 +479,8 @@ private:
   static T sDeltaTable alignas(16)[kTablePoints + 1][kFilterWidth];
   static bool sTablesInitialized;
 
+  // One row of kFilterWidth coefficients per phase, or empty when there would be more than kMaxPhaseRows.
+  std::vector<T> mPhaseRows;
   T mInputBuffer[NCHANS][kBufferSize * 2];
   int mWritePos = 0;
   const float mInputSampleRate;

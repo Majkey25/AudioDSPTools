@@ -102,16 +102,63 @@ void TestChannelCounts()
         throw std::runtime_error("Changing the channel counts changed the resampling latency");
 
       const auto actual = Render<Inputs, Outputs>(resampler, input, process, maxBlock);
-      const auto expected = Render<referenceChannels, referenceChannels>(reference, paddedInput, paddedProcess, maxBlock);
+      const auto expected =
+        Render<referenceChannels, referenceChannels>(reference, paddedInput, paddedProcess, maxBlock);
       for (size_t ch = 0; ch < Outputs; ++ch)
       {
-        if (std::none_of(expected[ch].begin(), expected[ch].end(), [](double sample) { return std::abs(sample) > 0.1; }))
+        if (std::none_of(
+              expected[ch].begin(), expected[ch].end(), [](double sample) { return std::abs(sample) > 0.1; }))
           throw std::runtime_error("Expected an audible signal in every output channel");
         for (size_t frame = 0; frame < frames; ++frame)
           if (!(std::abs(actual[ch][frame] - expected[ch][frame]) <= 1.0e-12))
             throw std::runtime_error("Resampling disagrees with the padded reference");
       }
     }
+}
+
+// One direction against the definition: the input's samples weighted with the Lanczos kernel around the output's time.
+template <typename T>
+void TestMatchesTheKernel(const double inputRate, const double outputRate, const double tolerance,
+                          const int inputFrames = 3000)
+{
+  constexpr int A = 12;
+  std::vector<T> input(inputFrames);
+  for (int i = 0; i < inputFrames; ++i)
+    input[i] = static_cast<T>(std::sin(0.31 * i) + 0.5 * std::sin(2.3 * i + 1.0));
+  std::vector<T> output(5 * inputFrames);
+
+  using Resampler = dsp::LanczosResampler<T, 1, A>;
+  const auto resampler = std::make_unique<Resampler>(static_cast<float>(inputRate), static_cast<float>(outputRate));
+  constexpr int blockSize = 100;
+  int outputFrames = 0;
+  for (int pushed = 0; pushed < inputFrames; pushed += blockSize)
+  {
+    T* in = input.data() + pushed;
+    T* out = output.data() + outputFrames;
+    resampler->PushBlock(&in, blockSize);
+    outputFrames += static_cast<int>(resampler->PopBlock(&out, output.size() - outputFrames));
+    resampler->RenormalizePhases();
+  }
+  if (outputFrames < 700)
+    throw std::runtime_error("Expected more output from the resampler");
+
+  for (int frame = 0; frame < outputFrames; ++frame)
+  {
+    // The resampler reads one input sample behind.
+    const double position = frame * inputRate / outputRate - 1.0;
+    const int nearest = static_cast<int>(std::floor(position));
+    double expected = 0.0;
+    for (int i = std::max(0, nearest - A + 1); i <= std::min(inputFrames - 1, nearest + A); ++i)
+    {
+      const double x = position - i;
+      const double kernel = std::abs(x) < 1.0e-9 ? 1.0
+                                                 : A * std::sin(iplug::PI * x) * std::sin(iplug::PI * x / A)
+                                                     / (iplug::PI * iplug::PI * x * x);
+      expected += kernel * input[i];
+    }
+    if (!(std::abs(output[frame] - expected) <= tolerance))
+      throw std::runtime_error("Resampling disagrees with the Lanczos kernel");
+  }
 }
 } // namespace
 
@@ -126,6 +173,17 @@ int main()
     TestChannelCounts<2, 3>();
     TestChannelCounts<3, 5>();
     TestChannelCounts<5, 3>();
+    for (const double hostRate : {44100.0, 88200.0, 96000.0, 176400.0, 192000.0})
+    {
+      TestMatchesTheKernel<double>(hostRate, 48000.0, 1.0e-10);
+      TestMatchesTheKernel<double>(48000.0, hostRate, 1.0e-10);
+      TestMatchesTheKernel<float>(hostRate, 48000.0, 1.0e-5);
+      TestMatchesTheKernel<float>(48000.0, hostRate, 1.0e-5);
+    }
+    // Longer than the resampler's ring buffer.
+    TestMatchesTheKernel<float>(44100.0, 48000.0, 1.0e-5, 140000);
+    // Too many phases for a row each: the interpolated table.
+    TestMatchesTheKernel<double>(44101.0, 48000.0, 1.0e-5);
   }
   catch (const std::exception& error)
   {
